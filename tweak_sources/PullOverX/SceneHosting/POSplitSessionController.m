@@ -5,7 +5,7 @@
 @property (nonatomic, readwrite, getter=isActive) BOOL active;
 @property (nonatomic, copy, readwrite) NSString *baseBundleIdentifier;
 @property (nonatomic, copy, readwrite) NSString *baseSceneIdentifier;
-@property (nonatomic, weak, readwrite) id baseScene;
+@property (nonatomic, strong, readwrite) id baseScene;
 @property (nonatomic, readwrite) BOOL baseSceneRequiresForegroundProtection;
 @end
 

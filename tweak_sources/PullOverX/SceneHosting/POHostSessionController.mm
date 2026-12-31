@@ -21,7 +21,7 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
 @property (nonatomic, assign) NSUInteger probeToken;
 @property (nonatomic, copy) NSString *prewarmedBundleId;
 @property (nonatomic, assign) CFTimeInterval prewarmTimestamp;
-@property (nonatomic, weak) FBScene *ownedSceneCandidate;
+@property (nonatomic, strong) FBScene *ownedSceneCandidate;
 @property (nonatomic, assign) CFTimeInterval ownedSceneCandidateActivationTime;
 @property (nonatomic, assign) BOOL systemDefaultFallbackActive;
 - (BOOL)shouldFallbackOwnedSceneCandidateForBundleId:(NSString *)bundleId
@@ -503,6 +503,9 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     if (![self isCurrentGeneration:generation bundleId:bundleId] ||
         ![self.manager isForegroundLeaseActiveForScene:scene bundleId:bundleId generation:generation] ||
         !sceneStack) {
+        if (sceneStack && !sceneStack.superview) {
+            [self.manager invalidateIOS26PresentationContainersInSceneStack:sceneStack];
+        }
         return;
     }
 

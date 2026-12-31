@@ -427,6 +427,10 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 -(void)purgeCachedSnapshots:(NSNotification *)notification{
     [presentationSnapshotCache removeAllObjects];
     [presentationSnapshotCacheOrder removeAllObjects];
+    if (panelState == POPanelStateClosed || (presentationSnapshotView && presentationSnapshotView.hidden)) {
+        [self clearPresentationSnapshot];
+    }
+    rl_purge_proxy_ring();
 }
 
 -(void)dealloc{
@@ -1061,7 +1065,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     };
     [presentationSnapshotCacheOrder removeObject:bundleId];
     [presentationSnapshotCacheOrder addObject:bundleId];
-    while (presentationSnapshotCacheOrder.count > 6) {
+    while (presentationSnapshotCacheOrder.count > 2) {
         NSString *oldestBundleId = presentationSnapshotCacheOrder.firstObject;
         [presentationSnapshotCacheOrder removeObjectAtIndex:0];
         [presentationSnapshotCache removeObjectForKey:oldestBundleId];
@@ -3785,6 +3789,9 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
                  generation:(NSUInteger)generation{
     if (controller != hostSession || !sceneStack || generation != controller.currentGeneration ||
         ![bundleId isEqualToString:controller.requestedBundleId]) {
+        if (sceneStack && sceneStack != contextView) {
+            [[ContextHostManager sharedInstance] invalidateIOS26PresentationContainersInSceneStack:sceneStack];
+        }
         return;
     }
     if (![bundleId isEqualToString:pinnedBundleId]) {

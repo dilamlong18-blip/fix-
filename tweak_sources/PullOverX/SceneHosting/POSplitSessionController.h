@@ -6,7 +6,7 @@
 @property (nonatomic, readonly, getter=isActive) BOOL active;
 @property (nonatomic, copy, readonly) NSString *baseBundleIdentifier;
 @property (nonatomic, copy, readonly) NSString *baseSceneIdentifier;
-@property (nonatomic, weak, readonly) id baseScene;
+@property (nonatomic, strong, readonly) id baseScene;
 @property (nonatomic, readonly) BOOL baseSceneRequiresForegroundProtection;
 
 + (instancetype)sharedInstance;

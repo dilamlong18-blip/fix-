@@ -96,6 +96,7 @@ dispatch_queue_t rl_tweak_queue(void);
 // puts one back: SpringBoard sends [target selector:argument] itself, on its main thread, when this app is gone -
 // its hooks are gone then too. The first registration for a target and selector counts (the stock value).
 void rl_when_app_gone(id target, SEL selector, NSUInteger argument);
+void rl_purge_proxy_ring(void);
 int rl_on_tweak_thread(void);
 #define dispatch_get_main_queue() rl_tweak_queue()
 #define pthread_main_np() rl_on_tweak_thread()

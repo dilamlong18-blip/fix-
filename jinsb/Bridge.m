@@ -25,6 +25,7 @@
 #include <objc/message.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <ctype.h>
 #include <os/lock.h>
 #include <mach-o/getsect.h>
@@ -51,8 +52,18 @@ enum { F_META = 1, F_NOOWN = 2, F_CLASS = 4, F_SHADOW = 8, F_WEAK = 16, F_KEPT =
 // ---------------- raw calls ----------------
 // Releases of remote objects are collected and sent in the unused slots of later pump turns on SpringBoard's main
 // queue: for SpringBoard that is like an autorelease pool that drains between two of its own activities.
-static os_unfair_lock g_rellock = OS_UNFAIR_LOCK_INIT; static uint64_t g_rel[8192]; static int g_nrel;
-void rl_release_later(uint64_t r) { if (!r || (r >> 63)) return; os_unfair_lock_lock(&g_rellock); if (g_nrel < 8192) g_rel[g_nrel++] = r; os_unfair_lock_unlock(&g_rellock); }
+static os_unfair_lock g_rellock = OS_UNFAIR_LOCK_INIT; static uint64_t *g_rel; static int g_nrel, g_relcap;
+void rl_release_later(uint64_t r) {
+    if (!r || (r >> 63)) return;
+    os_unfair_lock_lock(&g_rellock);
+    if (g_nrel >= g_relcap) {
+        int next = g_relcap ? g_relcap * 2 : 8192;
+        uint64_t *buf = realloc(g_rel, (size_t)next * sizeof(uint64_t));
+        if (buf) { g_rel = buf; g_relcap = next; }
+    }
+    if (g_nrel < g_relcap) g_rel[g_nrel++] = r;
+    os_unfair_lock_unlock(&g_rellock);
+}
 static int rel_take(uint64_t *o, int max) { os_unfair_lock_lock(&g_rellock); int n = g_nrel < max ? g_nrel : max; for (int i = 0; i < n; i++) o[i] = g_rel[--g_nrel]; os_unfair_lock_unlock(&g_rellock); return n; }
 
 extern void rl_local_invoke(void *fn, void *retbuf, void *frame, uint64_t size);
@@ -302,15 +313,48 @@ static int kind_of(uint64_t rc, uint64_t r) {       // by the class of r; asked 
     LOCKED(g_kinds[@(rc)] = @(kind)); return kind;
 }
 static id existing_for(uint64_t r) { __block id o; LOCKED(o = g_exp_r2l[@(r)] ?: [g_proxies objectForKey:@(r)]); return o; }
+#define RL_PROXY_RING_SIZE 128
+static id g_proxy_ring[RL_PROXY_RING_SIZE];
+static unsigned g_proxy_ring_at;
+
+void rl_purge_proxy_ring(void) {
+    caches();
+    id dropped[RL_PROXY_RING_SIZE];
+    LOCKED(
+        for (int i = 0; i < RL_PROXY_RING_SIZE; i++) {
+            dropped[i] = g_proxy_ring[i];
+            g_proxy_ring[i] = nil;
+        }
+    );
+    for (int i = 0; i < RL_PROXY_RING_SIZE; i++) dropped[i] = nil;
+    if (!g_rl_ready || g_inj_local || rl_parked()) return;
+    uint64_t rel[PUMP_K], relfn = pump_fn("objc_release");
+    if (!relfn) return;
+    Pump *p = &g_pumpA;
+    for (int turns = 0; turns < 64; turns++) {
+        int nr = rel_take(rel, PUMP_K);
+        if (!nr) break;
+        pump_begin(p);
+        for (int i = 0; i < nr; i++) {
+            uint64_t *f = pump_frame(p, i);
+            memset(f, 0, PUMP_FRAME);
+            f[0] = rel[i];
+            pump_set(p, i, relfn, -1, PUMP_FRAME);
+        }
+        int e = pump_run(p, nr, 30000);
+        pump_end(p);
+        if (e) break;
+    }
+}
+
 static RLProxy *proxy_make(uint64_t r, uint64_t rc, int owned) {
     twin_t *t = rc ? twin_by_remote(rc) : NULL; RLProxy *p = t && t->remote_rooted ? [t->local rl_rawAlloc] : [RLProxy rl_rawAlloc]; p->_r = r; p->_rcls = rc;
     if (t && t->remote_rooted) p->_flags |= F_SHADOW;
     __block RLProxy *have = nil; LOCKED(have = [g_proxies objectForKey:@(r)]; if (!have) { [g_proxies setObject:p forKey:@(r)]; if (p->_flags & F_SHADOW) CFSetAddValue(g_pinned, (__bridge void *)p); });
     if (have) { p->_flags |= F_NOOWN; if (owned) rl_release_later(r); return have; }
     if (!owned) rl_c("objc_retain", 1, r);
-    // The last few hundred proxies stay alive: a hook that gets the same icon view again a moment later finds its
-    // proxy (and what is cached in it) instead of asking SpringBoard for its class and retaining it once more.
-    if (!(p->_flags & F_SHADOW)) { static id ring[512]; static unsigned at; id old; LOCKED(old = ring[at & 511]; ring[at++ & 511] = p); old = nil; }
+    // Keep a small ring of recent proxies warm without pinning hundreds of transient snapshots/surfaces in SpringBoard.
+    if (!(p->_flags & F_SHADOW)) { id old; LOCKED(old = g_proxy_ring[g_proxy_ring_at & (RL_PROXY_RING_SIZE - 1)]; g_proxy_ring[g_proxy_ring_at++ & (RL_PROXY_RING_SIZE - 1)] = p); old = nil; }
     return p;
 }
 // An object of a tweak class that an EARLIER run of this app left in SpringBoard (a label still in a view, the target
@@ -331,10 +375,18 @@ void rl_assoc_store(id proxy, const void *key, id value) {
     RLProxy *p = rl_as_proxy(proxy); if (!p) return;
     LOCKED(if (!p->_assoc) p->_assoc = [NSMutableDictionary dictionary]; p->_assoc[@((uintptr_t)key)] = value ?: (id)kCFNull);
 }
+// The pointers in a list of SpringBoard. It is copied there first, in one turn: SpringBoard may take things out of a
+// mutable list between two calls, and an index past its end raises an exception that ends SpringBoard (#99). The
+// copy also keeps the objects alive; the caller releases *held when done with them. nil: too long.
+static NSData *list_pointers(uint64_t r, uint64_t *held) {
+    *held = 0; if (!rl_m(r, "count", 0)) return [NSData data];
+    uint64_t c = rl_m(r, "copy", 0), n = c ? rl_m(c, "count", 0) : 0; *held = c; if (n > 20000) return nil; if (!n) return [NSData data];
+    uint64_t t; uint64_t *l = rl_scratch(8 * n, &t); memset(l, 0, 8 * n); rl_m(c, "getObjects:range:", 3, t, 0ull, n); return [NSData dataWithBytes:l length:8 * n];
+}
 static id import_array(uint64_t r) {
-    uint64_t n = rl_m(r, "count", 0); if (n > 20000) return nil; if (!n) return @[];
-    uint64_t t; uint64_t *l = rl_scratch(8 * n, &t); rl_m(r, "getObjects:range:", 3, t, 0ull, n); NSData *ptrs = [NSData dataWithBytes:l length:8 * n]; const uint64_t *p = ptrs.bytes;
-    NSMutableArray *a = [NSMutableArray arrayWithCapacity:n]; for (uint64_t i = 0; i < n; i++) [a addObject:rl_import(p[i], 0, 0) ?: [NSNull null]]; return a;
+    uint64_t held; NSData *ptrs = list_pointers(r, &held); const uint64_t *p = ptrs.bytes; uint64_t n = ptrs.length / 8;
+    NSMutableArray *a = ptrs ? [NSMutableArray arrayWithCapacity:n] : nil; for (uint64_t i = 0; i < n; i++) [a addObject:rl_import(p[i], 0, 0) ?: [NSNull null]];
+    if (held) rl_release_later(held); return a;
 }
 id rl_import(uint64_t r, int keep, int owned) {
     if (!r) return nil; caches(); twins_load();
@@ -628,6 +680,15 @@ int rl_start(void) {
 #ifdef RL_APP_ENGINE        // only scripts run in an app; the compiled tweaks are SpringBoard's
     rl_hooks_install_pending();
 #else
+    static dispatch_once_t memOnce;
+    dispatch_once(&memOnce, ^{
+        [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
+                                                        object:nil
+                                                         queue:nil
+                                                    usingBlock:^(__unused NSNotification *note) {
+            dispatch_async(rl_tweak_queue(), ^{ rl_purge_proxy_ring(); });
+        }];
+    });
     rl_leftovers_clean(); rl_hooks_install_pending(); rl_tweaks_start();
 #endif
     script_start_all(); return 0;
@@ -726,12 +787,19 @@ int rl_screenshot_screen(int index, NSString *path) {
     if (img) rl_release_later(img); if (cg) rl_c("CGImageRelease", 1, cg); rl_c("CFRelease", 1, surf); rl_release_owned(owned);
     rl_log(@"[BRIDGE] screen %d %s: %@", index, ok ? "written" : "failed", path); return ok ? 0 : -1;
 }
-static int g_poke; static uint64_t g_first, g_all[512]; static int g_quiet, g_nall;
-static void walk(uint64_t v, uint64_t cls, int depth, int *seen, int *found) {
-    if (!v || depth > 60 || ++*seen > 20000) return;
-    if (g_quiet) { if (rl_m(v, "isKindOfClass:", 1, cls) & 1) { if (!g_first) g_first = v; if (g_nall < 512) g_all[g_nall++] = v; ++*found; } }
+static int g_poke;
+typedef struct { uint64_t cls; int quiet, seen, found, nall; uint64_t all[512]; } walk_t;
+static void walk(uint64_t v, walk_t *w, int depth);
+static void walk_list(uint64_t list, walk_t *w, int depth, uint64_t most) {
+    uint64_t held; NSData *ptrs = list_pointers(list, &held); const uint64_t *p = ptrs.bytes; uint64_t n = ptrs.length / 8;
+    for (uint64_t i = 0; i < n && i < most; i++) walk(p[i], w, depth);
+    if (held) rl_release_later(held);
+}
+static void walk(uint64_t v, walk_t *w, int depth) {
+    if (!v || depth > 60 || ++w->seen > 20000) return; uint64_t cls = w->cls;
+    if (w->quiet) { if (rl_m(v, "isKindOfClass:", 1, cls) & 1) { if (w->nall < 512) { rl_c("objc_retain", 1, v); w->all[w->nall++] = v; } w->found++; } }
     else if (rl_m(v, "isKindOfClass:", 1, cls) & 1) {
-        UILabel *p = (UILabel *)[RLProxy proxyWithRemote:v]; CGRect fr = p.frame; ++*found;
+        UILabel *p = (UILabel *)[RLProxy proxyWithRemote:v]; CGRect fr = p.frame; w->found++;
         if (![p respondsToSelector:@selector(attributedText)]) { rl_log(@"[VIEW] %@ window=%d hidden=%d frame={%.0f,%.0f,%.0f,%.0f} subviews=%lu", rl_string(rl_c("object_getClassName", 1, v)), p.window != nil, (int)p.hidden, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height, (unsigned long)p.subviews.count); }
         else {
         rl_log(@"[VIEW] %@ lines=%ld window=%d frame={%.0f,%.0f,%.0f,%.0f} text=\"%@\"", rl_string(rl_c("object_getClassName", 1, v)), (long)p.numberOfLines, p.window != nil, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height,
@@ -739,25 +807,24 @@ static void walk(uint64_t v, uint64_t cls, int depth, int *seen, int *found) {
         if (g_poke) { NSString *tx = p.text; if ([tx containsString:@":"]) { [p setText:tx]; rl_log(@"[VIEW]   setText: sent again -> text=\"%@\" lines=%ld", [[p.attributedText string] stringByReplacingOccurrencesOfString:@"\n" withString:@"\\n"], (long)p.numberOfLines); } }
         }
     }
-    uint64_t subs = rl_m_retained(v, "subviews", 0), n = rl_m(subs, "count", 0);
-    for (uint64_t i = 0; i < n && i < 500; i++) walk(rl_m(subs, "objectAtIndex:", 1, i), cls, depth + 1, seen, found);
-    rl_release_later(subs);
+    uint64_t subs = rl_m_retained(v, "subviews", 0);
+    if (subs) { walk_list(subs, w, depth + 1, 500); rl_release_later(subs); }
 }
 void rl_poke_views(const char *cname) { g_poke = 1; rl_dump_views(cname); g_poke = 0; }
 NSArray *rl_find_views(const char *cname) {     // the views of that class in SpringBoard's windows (at most 512), as proxies
-    uint64_t cls = rl_class(cname); if (!cls) return @[]; g_first = 0; g_nall = 0; g_quiet = 1; int seen = 0, found = 0; NSMutableArray *out = [NSMutableArray array];
-    uint64_t wins = rl_m_retained(rl_class("UIWindow"), "allWindowsIncludingInternalWindows:onlyVisibleWindows:", 2, 1ull, 0ull), n = rl_m(wins, "count", 0);
-    for (uint64_t i = 0; i < n; i++) walk(rl_m(wins, "objectAtIndex:", 1, i), cls, 0, &seen, &found);
-    for (int i = 0; i < g_nall; i++) { id o = rl_import(g_all[i], 1, 0); if (o) [out addObject:o]; }
-    rl_release_later(wins); g_quiet = 0; return out;
+    uint64_t cls = rl_class(cname); if (!cls) return @[]; walk_t w = { .cls = cls, .quiet = 1 }; NSMutableArray *out = [NSMutableArray array];
+    uint64_t wins = rl_m_retained(rl_class("UIWindow"), "allWindowsIncludingInternalWindows:onlyVisibleWindows:", 2, 1ull, 0ull);
+    if (wins) { walk_list(wins, &w, 0, 20000); rl_release_later(wins); }
+    for (int i = 0; i < w.nall; i++) { id o = rl_import(w.all[i], 1, 1); if (o) [out addObject:o]; }
+    return out;
 }
 uint64_t rl_find_view(const char *cname) { NSArray *a = rl_find_views(cname); return a.count ? rl_export(a[0], nil) : 0; }
 void rl_dump_views(const char *cname) {
     @autoreleasepool {
         uint64_t cls = rl_class(cname); if (!cls) { rl_log(@"[VIEW] class %s is not loaded in SpringBoard", cname); return; }
-        uint64_t wins = rl_m_retained(rl_class("UIWindow"), "allWindowsIncludingInternalWindows:onlyVisibleWindows:", 2, 1ull, 0ull), n = rl_m(wins, "count", 0); int seen = 0, found = 0;
-        for (uint64_t i = 0; i < n; i++) walk(rl_m(wins, "objectAtIndex:", 1, i), cls, 0, &seen, &found);
-        rl_release_later(wins);
-        rl_log(@"[VIEW] %d %s among %d views in %llu windows", found, cname, seen, n);
+        walk_t w = { .cls = cls };
+        uint64_t wins = rl_m_retained(rl_class("UIWindow"), "allWindowsIncludingInternalWindows:onlyVisibleWindows:", 2, 1ull, 0ull), n = wins ? rl_m(wins, "count", 0) : 0;
+        if (wins) { walk_list(wins, &w, 0, 20000); rl_release_later(wins); }
+        rl_log(@"[VIEW] %d %s among %d views in %llu windows", w.found, cname, w.seen, n);
     }
 }

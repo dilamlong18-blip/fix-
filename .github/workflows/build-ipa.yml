@@ -1,0 +1,80 @@
+name: Build mlgm66/jinsb IPA (Fixed)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build Unsigned arm64e/arm64e.x1 IPA
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & SDK version
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Rebuild PullOverX assembly from patched sources
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/theos/bin"
+          printf '#!/bin/sh\nexit 0\n' > "$HOME/theos/bin/logos.pl"
+          chmod +x "$HOME/theos/bin/logos.pl" tools/add_tweak.sh tools/make_source.py
+          THEOS="$HOME/theos" ./tools/add_tweak.sh tweak_sources/PullOverX PullOverX
+
+      - name: Build inline default source and unsigned jinsb.app
+        run: |
+          set -euo pipefail
+          python3 tools/make_source.py source --inline jinsb/default_source.json
+          xcodebuild \
+            -project jinsb.xcodeproj \
+            -scheme jinsb \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=26.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Create universal arm64e + arm64e.x1 unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/jinsb.app"
+          test -d "$APP"
+          rm -rf out Payload
+          mkdir -p out Payload
+          cp -R "$APP" Payload/jinsb.app
+          BIN="Payload/jinsb.app/jinsb"
+          xcrun strip -x "$BIN" || true
+          cp "$BIN" out/jinsb.arm64e
+          cp "$BIN" out/jinsb.x1
+          python3 - out/jinsb.x1 <<'PY'
+          import sys, struct
+          p = sys.argv[1]
+          d = bytearray(open(p, 'rb').read())
+          assert struct.unpack_from('<II', d, 0) == (0xfeedfacf, 0x100000c), 'not a thin arm64 Mach-O'
+          sub = struct.unpack_from('<I', d, 8)[0]
+          assert (sub & 0xffffff) == 2, f'not arm64e: {hex(sub)}'
+          struct.pack_into('<I', d, 8, (sub & 0xff000000) | 12)
+          open(p, 'wb').write(d)
+          PY
+          lipo -create out/jinsb.arm64e out/jinsb.x1 -output "$BIN"
+          lipo -info "$BIN"
+          zip -qr out/jinsb-mlgm-fixed-unsigned.ipa Payload
+          ls -lh out/jinsb-mlgm-fixed-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jinsb-mlgm-fixed-unsigned-ipa
+          path: out/jinsb-mlgm-fixed-unsigned.ipa

@@ -723,8 +723,8 @@ typedef NS_ENUM(NSUInteger, POLeaseEnd) {
 @property (nonatomic, assign) BOOL runtimeHostedOrientationAuthorityActive;
 @property (nonatomic, assign) BOOL runtimeClientOrientationBaselineEstablished;
 @property (nonatomic, assign) BOOL retainedRuntimeSourceRebasePending;
-@property (nonatomic, weak) FBScene *observedClientSettingsScene;
-@property (nonatomic, weak) FBScene *observedContentStateScene;
+@property (nonatomic, strong) FBScene *observedClientSettingsScene;
+@property (nonatomic, strong) FBScene *observedContentStateScene;
 @property (nonatomic, assign, getter=isForegroundLeaseActive) BOOL foregroundLeaseActive;
 @property (nonatomic, assign) NSUInteger activeLeaseGeneration;
 @property (nonatomic, strong) id processAssertion;
@@ -736,7 +736,7 @@ typedef NS_ENUM(NSUInteger, POLeaseEnd) {
 @property (nonatomic, strong) UIView *ios26PresentationContainer;
 @property (nonatomic, copy) NSArray<FBSceneLayer *> *publishedMainLayers;
 @property (nonatomic, strong) id publishedKeyboardLayer;
-@property (nonatomic, weak) UIView *publishedKeyboardStack;
+@property (nonatomic, strong) UIView *publishedKeyboardStack;
 @property (nonatomic, assign) CGSize publishedSceneStackSize;
 @property (nonatomic, assign) UIInterfaceOrientation publishedSceneStackOrientation;
 @property (nonatomic, assign) BOOL forceNextPublishedSceneStackRebuild;
@@ -745,7 +745,7 @@ typedef NS_ENUM(NSUInteger, POLeaseEnd) {
 @property (nonatomic, assign) int ownedHostedProcessPID;
 @property (nonatomic, assign) BOOL ownedHostedSceneServerFrameCanonicalized;
 @property (nonatomic, assign) BOOL ownedHostedSceneCapabilityProven;
-@property (nonatomic, weak) FBScene *systemHostedSnapshotScene;
+@property (nonatomic, strong) FBScene *systemHostedSnapshotScene;
 @property (nonatomic, strong) id systemHostedOriginalSettings;
 @property (nonatomic, assign) CGRect systemHostedOriginalFrame;
 @property (nonatomic, assign) BOOL systemHostedInitialFrameApplied;
@@ -1038,13 +1038,11 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     static const NSUInteger delayCount = sizeof(delays) / sizeof(delays[0]);
     if (attempt >= delayCount) return;
 
-    __weak FBScene *weakScene = scene;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(delays[attempt] * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        FBScene *scene = weakScene;
         if (!scene || !strongSelf || !strongSelf.ios26HostedContentRecoveryPending ||
             strongSelf.ios26HostedContentRecoveryToken != token ||
             !strongSelf.isForegroundLeaseActive || strongSelf.hostedScene != scene ||
@@ -2315,157 +2313,181 @@ static POLayerKind POClassifyLayer(id layer) {
         return nil;
     }
 
-    @try {
-
-        Class snapshotContextClass = NSClassFromString(@"FBSceneSnapshotContext");
-        SEL initContextSelector = NSSelectorFromString(@"initWithScene:");
-        SEL createSnapshotSelector = NSSelectorFromString(@"createSnapshotWithContext:");
-        SEL prefixedCreateSnapshotSelector = NSSelectorFromString(@"prui_createSnapshotWithContext:");
-        SEL alternatePrefixedCreateSnapshotSelector = NSSelectorFromString(@"pruis_createSnapshotWithContext:");
-        SEL configuredContextSelector = NSSelectorFromString(@"prui_snapshotContextConfiguredWithOptions:");
-        SEL sceneSnapshotContextSelector = NSSelectorFromString(@"snapshotContext");
-        BOOL usesIOS26SnapshotSelector =
-            POSystemMajorVersion() >= 26;
-        if (usesIOS26SnapshotSelector && [scene respondsToSelector:prefixedCreateSnapshotSelector]) {
-            createSnapshotSelector = prefixedCreateSnapshotSelector;
-        } else if (usesIOS26SnapshotSelector &&
-                   [scene respondsToSelector:alternatePrefixedCreateSnapshotSelector]) {
-            createSnapshotSelector = alternatePrefixedCreateSnapshotSelector;
-        }
-        if (![scene respondsToSelector:createSnapshotSelector]) {
-            return nil;
-        }
-
-        id snapshotContext = nil;
-        if (usesIOS26SnapshotSelector) {
-            if ([scene respondsToSelector:configuredContextSelector]) {
-                snapshotContext = ((id (*)(id, SEL, NSInteger))objc_msgSend)(scene,
-                                                                              configuredContextSelector,
-                                                                              0);
+    UIImage *resultImage = nil;
+    @autoreleasepool {
+        @try {
+            Class snapshotContextClass = NSClassFromString(@"FBSceneSnapshotContext");
+            SEL initContextSelector = NSSelectorFromString(@"initWithScene:");
+            SEL createSnapshotSelector = NSSelectorFromString(@"createSnapshotWithContext:");
+            SEL prefixedCreateSnapshotSelector = NSSelectorFromString(@"prui_createSnapshotWithContext:");
+            SEL alternatePrefixedCreateSnapshotSelector = NSSelectorFromString(@"pruis_createSnapshotWithContext:");
+            SEL configuredContextSelector = NSSelectorFromString(@"prui_snapshotContextConfiguredWithOptions:");
+            SEL sceneSnapshotContextSelector = NSSelectorFromString(@"snapshotContext");
+            BOOL usesIOS26SnapshotSelector =
+                POSystemMajorVersion() >= 26;
+            if (usesIOS26SnapshotSelector && [scene respondsToSelector:prefixedCreateSnapshotSelector]) {
+                createSnapshotSelector = prefixedCreateSnapshotSelector;
+            } else if (usesIOS26SnapshotSelector &&
+                       [scene respondsToSelector:alternatePrefixedCreateSnapshotSelector]) {
+                createSnapshotSelector = alternatePrefixedCreateSnapshotSelector;
             }
-            if (!snapshotContext && [scene respondsToSelector:sceneSnapshotContextSelector]) {
-                snapshotContext = ((id (*)(id, SEL))objc_msgSend)(scene, sceneSnapshotContextSelector);
-            }
-        } else {
-            if (!snapshotContextClass ||
-                ![snapshotContextClass instancesRespondToSelector:initContextSelector]) {
+            if (![scene respondsToSelector:createSnapshotSelector]) {
                 return nil;
             }
-            snapshotContext = ((id (*)(id, SEL, id))objc_msgSend)([snapshotContextClass alloc],
-                                                                  initContextSelector,
-                                                                  scene);
-            SEL setOrientationSelector = NSSelectorFromString(@"setOrientation:");
-            if (snapshotContext && [snapshotContext respondsToSelector:setOrientationSelector]) {
-                ((void (*)(id, SEL, NSInteger))objc_msgSend)(snapshotContext,
-                                                             setOrientationSelector,
-                                                             1);
+
+            id snapshotContext = nil;
+            if (usesIOS26SnapshotSelector) {
+                if ([scene respondsToSelector:configuredContextSelector]) {
+                    snapshotContext = ((id (*)(id, SEL, NSInteger))objc_msgSend)(scene,
+                                                                                  configuredContextSelector,
+                                                                                  0);
+                }
+                if (!snapshotContext && [scene respondsToSelector:sceneSnapshotContextSelector]) {
+                    snapshotContext = ((id (*)(id, SEL))objc_msgSend)(scene, sceneSnapshotContextSelector);
+                }
+            } else {
+                if (!snapshotContextClass ||
+                    ![snapshotContextClass instancesRespondToSelector:initContextSelector]) {
+                    return nil;
+                }
+                snapshotContext = ((id (*)(id, SEL, id))objc_msgSend)([snapshotContextClass alloc],
+                                                                      initContextSelector,
+                                                                      scene);
+                SEL setOrientationSelector = NSSelectorFromString(@"setOrientation:");
+                if (snapshotContext && [snapshotContext respondsToSelector:setOrientationSelector]) {
+                    ((void (*)(id, SEL, NSInteger))objc_msgSend)(snapshotContext,
+                                                                 setOrientationSelector,
+                                                                 1);
+                }
             }
-        }
-        if (!snapshotContext) {
-            return nil;
-        }
-
-        CGSize logicalSize = POIsConcreteInterfaceOrientation(sourceOrientation)
-            ? [self hostedCanvasSizeForOrientation:sourceOrientation]
-            : CGSizeZero;
-        if (logicalSize.width <= 0 || logicalSize.height <= 0) {
-            id sceneSettings = [scene respondsToSelector:@selector(settings)] ? [scene settings] : nil;
-            SEL sceneFrameSelector = NSSelectorFromString(@"frame");
-            if ([sceneSettings respondsToSelector:sceneFrameSelector]) {
-                logicalSize = ((CGRect (*)(id, SEL))objc_msgSend)(sceneSettings, sceneFrameSelector).size;
+            if (!snapshotContext) {
+                return nil;
             }
-        }
-        SEL setSnapshotFrameSelector = NSSelectorFromString(@"setFrame:");
-        if (logicalSize.width > 0 && logicalSize.height > 0 &&
-            [snapshotContext respondsToSelector:setSnapshotFrameSelector]) {
-            ((void (*)(id, SEL, CGRect))objc_msgSend)(snapshotContext,
-                                                      setSnapshotFrameSelector,
-                                                      (CGRect){ CGPointZero, logicalSize });
-        }
 
-        SEL settingsSelector = NSSelectorFromString(@"settings");
-        SEL setSettingsSelector = NSSelectorFromString(@"setSettings:");
-        if ([snapshotContext respondsToSelector:settingsSelector] &&
-            [snapshotContext respondsToSelector:setSettingsSelector]) {
-            id contextSettings = ((id (*)(id, SEL))objc_msgSend)(snapshotContext, settingsSelector);
-            id referenceSettings = [contextSettings mutableCopy];
-            SEL setInterfaceOrientationSelector = NSSelectorFromString(@"setInterfaceOrientation:");
-            if (referenceSettings && [referenceSettings respondsToSelector:setInterfaceOrientationSelector]) {
-                ((void (*)(id, SEL, NSInteger))objc_msgSend)(referenceSettings,
-                                                             setInterfaceOrientationSelector,
-                                                             (NSInteger)UIInterfaceOrientationPortrait);
-                ((void (*)(id, SEL, id))objc_msgSend)(snapshotContext,
-                                                       setSettingsSelector,
-                                                       referenceSettings);
+            SEL setScaleSelector = NSSelectorFromString(@"setScale:");
+            if ([snapshotContext respondsToSelector:setScaleSelector]) {
+                ((void (*)(id, SEL, CGFloat))objc_msgSend)(snapshotContext, setScaleSelector, 1.0);
             }
-        }
 
-        id snapshot = ((id (*)(id, SEL, id))objc_msgSend)(scene,
-                                                          createSnapshotSelector,
-                                                          snapshotContext);
-        if (!snapshot && usesIOS26SnapshotSelector &&
-            createSnapshotSelector != alternatePrefixedCreateSnapshotSelector &&
-            [scene respondsToSelector:alternatePrefixedCreateSnapshotSelector]) {
-            snapshot = ((id (*)(id, SEL, id))objc_msgSend)(scene,
-                                                            alternatePrefixedCreateSnapshotSelector,
-                                                            snapshotContext);
-        }
-        if (!snapshot && usesIOS26SnapshotSelector &&
-            createSnapshotSelector != NSSelectorFromString(@"createSnapshotWithContext:") &&
-            [scene respondsToSelector:NSSelectorFromString(@"createSnapshotWithContext:")]) {
-            snapshot = ((id (*)(id, SEL, id))objc_msgSend)(scene,
-                                                            NSSelectorFromString(@"createSnapshotWithContext:"),
-                                                            snapshotContext);
-        }
-        if (!snapshot) {
-            return nil;
-        }
-
-        SEL protectedSelector = NSSelectorFromString(@"hasProtectedContent");
-        if ([snapshot respondsToSelector:protectedSelector] &&
-            ((BOOL (*)(id, SEL))objc_msgSend)(snapshot, protectedSelector)) {
-            return nil;
-        }
-
-        SEL captureSelector = NSSelectorFromString(@"capture");
-        if (![snapshot respondsToSelector:captureSelector] ||
-            !((BOOL (*)(id, SEL))objc_msgSend)(snapshot, captureSelector)) {
-            return nil;
-        }
-
-        SEL imageSelector = NSSelectorFromString(@"CGImage");
-        if (![snapshot respondsToSelector:imageSelector]) {
-            return nil;
-        }
-        CGImageRef imageRef = ((CGImageRef (*)(id, SEL))objc_msgSend)(snapshot, imageSelector);
-        if (!imageRef) {
-            return nil;
-        }
-
-        CGFloat pixelWidth = (CGFloat)rl_c("CGImageGetWidth", 1, (uint64_t)imageRef);
-        CGFloat pixelHeight = (CGFloat)rl_c("CGImageGetHeight", 1, (uint64_t)imageRef);
-        CGFloat imageScale = UIScreen.mainScreen.scale;
-        if (logicalSize.width > 0 && logicalSize.height > 0) {
-            CGFloat scaleX = pixelWidth / logicalSize.width;
-            CGFloat scaleY = pixelHeight / logicalSize.height;
-            CGFloat tolerance = MAX(0.05, MIN(scaleX, scaleY) * 0.03);
-            if (isfinite(scaleX) && isfinite(scaleY) && scaleX > 0 && scaleY > 0 &&
-                fabs(scaleX - scaleY) <= tolerance) {
-                imageScale = (scaleX + scaleY) * 0.5;
+            CGSize logicalSize = POIsConcreteInterfaceOrientation(sourceOrientation)
+                ? [self hostedCanvasSizeForOrientation:sourceOrientation]
+                : CGSizeZero;
+            if (logicalSize.width <= 0 || logicalSize.height <= 0) {
+                id sceneSettings = [scene respondsToSelector:@selector(settings)] ? [scene settings] : nil;
+                SEL sceneFrameSelector = NSSelectorFromString(@"frame");
+                if ([sceneSettings respondsToSelector:sceneFrameSelector]) {
+                    logicalSize = ((CGRect (*)(id, SEL))objc_msgSend)(sceneSettings, sceneFrameSelector).size;
+                }
             }
-        }
-        if (!isfinite(imageScale) || imageScale <= 0) {
-            imageScale = 1.0;
-        }
+            SEL setSnapshotFrameSelector = NSSelectorFromString(@"setFrame:");
+            if (logicalSize.width > 0 && logicalSize.height > 0 &&
+                [snapshotContext respondsToSelector:setSnapshotFrameSelector]) {
+                ((void (*)(id, SEL, CGRect))objc_msgSend)(snapshotContext,
+                                                          setSnapshotFrameSelector,
+                                                          (CGRect){ CGPointZero, logicalSize });
+            }
 
-        UIImage *image = [UIImage imageWithCGImage:imageRef
-                                             scale:imageScale
-                                       orientation:UIImageOrientationUp];
-        *capturedOrientation = sourceOrientation;
-        return image;
-    } @catch (NSException *exception) {
-        return nil;
+            SEL settingsSelector = NSSelectorFromString(@"settings");
+            SEL setSettingsSelector = NSSelectorFromString(@"setSettings:");
+            if ([snapshotContext respondsToSelector:settingsSelector] &&
+                [snapshotContext respondsToSelector:setSettingsSelector]) {
+                id contextSettings = ((id (*)(id, SEL))objc_msgSend)(snapshotContext, settingsSelector);
+                id referenceSettings = [contextSettings mutableCopy];
+                SEL setInterfaceOrientationSelector = NSSelectorFromString(@"setInterfaceOrientation:");
+                if (referenceSettings && [referenceSettings respondsToSelector:setInterfaceOrientationSelector]) {
+                    ((void (*)(id, SEL, NSInteger))objc_msgSend)(referenceSettings,
+                                                                 setInterfaceOrientationSelector,
+                                                                 (NSInteger)UIInterfaceOrientationPortrait);
+                    ((void (*)(id, SEL, id))objc_msgSend)(snapshotContext,
+                                                           setSettingsSelector,
+                                                           referenceSettings);
+                }
+            }
+
+            id snapshot = ((id (*)(id, SEL, id))objc_msgSend)(scene,
+                                                              createSnapshotSelector,
+                                                              snapshotContext);
+            if (!snapshot && usesIOS26SnapshotSelector &&
+                createSnapshotSelector != alternatePrefixedCreateSnapshotSelector &&
+                [scene respondsToSelector:alternatePrefixedCreateSnapshotSelector]) {
+                snapshot = ((id (*)(id, SEL, id))objc_msgSend)(scene,
+                                                                alternatePrefixedCreateSnapshotSelector,
+                                                                snapshotContext);
+            }
+            if (!snapshot && usesIOS26SnapshotSelector &&
+                createSnapshotSelector != NSSelectorFromString(@"createSnapshotWithContext:") &&
+                [scene respondsToSelector:NSSelectorFromString(@"createSnapshotWithContext:")]) {
+                snapshot = ((id (*)(id, SEL, id))objc_msgSend)(scene,
+                                                                NSSelectorFromString(@"createSnapshotWithContext:"),
+                                                                snapshotContext);
+            }
+            if (!snapshot) {
+                return nil;
+            }
+
+            SEL protectedSelector = NSSelectorFromString(@"hasProtectedContent");
+            if ([snapshot respondsToSelector:protectedSelector] &&
+                ((BOOL (*)(id, SEL))objc_msgSend)(snapshot, protectedSelector)) {
+                return nil;
+            }
+
+            SEL captureSelector = NSSelectorFromString(@"capture");
+            if (![snapshot respondsToSelector:captureSelector] ||
+                !((BOOL (*)(id, SEL))objc_msgSend)(snapshot, captureSelector)) {
+                return nil;
+            }
+
+            SEL imageSelector = NSSelectorFromString(@"CGImage");
+            if (![snapshot respondsToSelector:imageSelector]) {
+                return nil;
+            }
+            CGImageRef imageRef = ((CGImageRef (*)(id, SEL))objc_msgSend)(snapshot, imageSelector);
+            if (!imageRef) {
+                return nil;
+            }
+
+            CGFloat pixelWidth = (CGFloat)rl_c("CGImageGetWidth", 1, (uint64_t)imageRef);
+            CGFloat pixelHeight = (CGFloat)rl_c("CGImageGetHeight", 1, (uint64_t)imageRef);
+            CGFloat imageScale = UIScreen.mainScreen.scale;
+            if (logicalSize.width > 0 && logicalSize.height > 0) {
+                CGFloat scaleX = pixelWidth / logicalSize.width;
+                CGFloat scaleY = pixelHeight / logicalSize.height;
+                CGFloat tolerance = MAX(0.05, MIN(scaleX, scaleY) * 0.03);
+                if (isfinite(scaleX) && isfinite(scaleY) && scaleX > 0 && scaleY > 0 &&
+                    fabs(scaleX - scaleY) <= tolerance) {
+                    imageScale = (scaleX + scaleY) * 0.5;
+                }
+            }
+            if (!isfinite(imageScale) || imageScale <= 0) {
+                imageScale = 1.0;
+            }
+
+            UIImage *rawImage = [UIImage imageWithCGImage:imageRef
+                                                    scale:imageScale
+                                              orientation:UIImageOrientationUp];
+            CGSize pointSize = rawImage.size;
+            if (rawImage && imageScale > 1.25 &&
+                pointSize.width > 0 && pointSize.height > 0 &&
+                isfinite(pointSize.width) && isfinite(pointSize.height) &&
+                [rawImage respondsToSelector:@selector(imageByPreparingThumbnailOfSize:)]) {
+                UIImage *thumbnail = [rawImage imageByPreparingThumbnailOfSize:pointSize];
+                if (thumbnail && thumbnail.size.width > 0 && thumbnail.size.height > 0) {
+                    resultImage = thumbnail;
+                }
+            }
+            if (!resultImage) {
+                resultImage = rawImage;
+            }
+        } @catch (NSException *exception) {
+            return nil;
+        }
     }
+
+    rl_purge_proxy_ring();
+    if (resultImage && capturedOrientation) {
+        *capturedOrientation = sourceOrientation;
+    }
+    return resultImage;
 }
 
 -(BOOL)isOwnedHostedSceneCapabilityProven:(FBScene *)scene bundleId:(NSString *)bundleId{

@@ -23,6 +23,7 @@ void    *rl_scratch(size_t n, uint64_t *target_address);             // short-li
 uint64_t rl_cstr(const char *s);
 NSString *rl_string(uint64_t remote_cstring);                        // copy of a C string of the target
 void     rl_release_later(uint64_t remote_object);                   // objc_release on SpringBoard's main thread, with one of the next calls
+void     rl_purge_proxy_ring(void);                                  // drop cached temporary proxies and flush pending SpringBoard releases
 
 // ---- argument layout of a method type encoding (AAPCS64, registers only) ----
 enum { RL_NONE, RL_INT, RL_FP, RL_INDIRECT, RL_UNSUPPORTED };
