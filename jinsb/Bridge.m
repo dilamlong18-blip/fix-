@@ -317,6 +317,7 @@ static id existing_for(uint64_t r) { __block id o; LOCKED(o = g_exp_r2l[@(r)] ?:
 static id g_proxy_ring[RL_PROXY_RING_SIZE];
 static unsigned g_proxy_ring_at;
 
+#ifndef RL_APP_ENGINE
 void rl_purge_proxy_ring(void) {
     caches();
     id dropped[RL_PROXY_RING_SIZE];
@@ -346,6 +347,7 @@ void rl_purge_proxy_ring(void) {
         if (e) break;
     }
 }
+#endif
 
 static RLProxy *proxy_make(uint64_t r, uint64_t rc, int owned) {
     twin_t *t = rc ? twin_by_remote(rc) : NULL; RLProxy *p = t && t->remote_rooted ? [t->local rl_rawAlloc] : [RLProxy rl_rawAlloc]; p->_r = r; p->_rcls = rc;
