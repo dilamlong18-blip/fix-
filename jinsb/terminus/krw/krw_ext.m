@@ -54,7 +54,7 @@ void KRWExtCalibrateStores(KRWContext *context, int flavor, unsigned count,
             containsObject:@"--no-store-calibration"]) return;
     const size_t window = (size_t)count * sizeof(uint32_t);
     if ((dataAddress & 7) != 0 || window < 24 || frozen.length != window ||
-        count > HOST_VM_INFO64_COUNT) return;
+        count > 0x68U) return;
     const unsigned trials = 3;
     uint64_t worstMicroseconds = 0;
     unsigned worstPolls = 0, completed = 0;
@@ -72,7 +72,7 @@ void KRWExtCalibrateStores(KRWContext *context, int flavor, unsigned count,
         const uint64_t start = mach_absolute_time();
         unsigned polls = 0;
         BOOL visible = NO;
-        uint32_t words[HOST_VM_INFO64_COUNT];
+        uint32_t words[0x68];
         while (!visible) {
             mach_msg_type_number_t got = count;
             ++polls;

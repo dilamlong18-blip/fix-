@@ -16,6 +16,7 @@ jobs:
 
       - name: Show Xcode & SDK version
         run: |
+          ls -d /Applications/Xcode*.app || true
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
