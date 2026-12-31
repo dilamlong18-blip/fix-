@@ -31,7 +31,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/make_source.py source --inline jinsb/default_source.json
-          xcodebuild \
+          if ! xcodebuild \
             -project jinsb.xcodeproj \
             -scheme jinsb \
             -configuration Release \
@@ -44,7 +44,14 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            build
+            build > build.log 2>&1; then
+            grep -E "error:|Undefined symbols|ld:" build.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 120 build.log
+            exit 1
+          fi
+          tail -n 20 build.log
 
       - name: Create universal arm64e + arm64e.x1 unsigned IPA
         run: |
